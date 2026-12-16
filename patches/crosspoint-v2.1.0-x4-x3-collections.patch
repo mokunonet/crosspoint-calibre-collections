@@ -1,0 +1,44 @@
+diff --git a/src/activities/ActivityManager.h b/src/activities/ActivityManager.h
+index 4a19c21..8b7e340 100644
+--- a/src/activities/ActivityManager.h
++++ b/src/activities/ActivityManager.h
+@@ -28,6 +28,7 @@ class ActivityManager {
+  public:
+   void goToHome();
+   void goToLibrary();
++  void goToCollections();
+   void goToSettings();
+   void openBookByPath(const char* sdPath);
+ };
+diff --git a/src/activities/ActivityManager.cpp b/src/activities/ActivityManager.cpp
+index 9180d12..c42f881 100644
+--- a/src/activities/ActivityManager.cpp
++++ b/src/activities/ActivityManager.cpp
+@@ -4,6 +4,7 @@
+ #include "activities/home/HomeActivity.h"
+ #include "activities/library/LibraryListActivity.h"
++#include "activities/collections/CollectionsActivity.h"
+ #include "activities/settings/SettingsActivity.h"
+ 
+ void ActivityManager::goToLibrary() {
+   pushActivity(std::make_unique<LibraryListActivity>(*this));
+ }
++
++void ActivityManager::goToCollections() {
++  pushActivity(std::make_unique<crosspoint::collections::CollectionsActivity>(*this));
++}
+diff --git a/src/activities/home/HomeActivity.cpp b/src/activities/home/HomeActivity.cpp
+index 7c31b04..e19d442 100644
+--- a/src/activities/home/HomeActivity.cpp
++++ b/src/activities/home/HomeActivity.cpp
+@@ -62,6 +62,10 @@ void HomeActivity::buildHomeMenu() {
+   addMenuItem("Library", IconType::Library, [this]() {
+     activityManager_.goToLibrary();
+   });
++
++  addMenuItem("Collections", IconType::Folder, [this]() {
++    activityManager_.goToCollections();
++  });
+ 
+   addMenuItem("File Transfer", IconType::Transfer, [this]() {
+     activityManager_.goToFileTransfer();
