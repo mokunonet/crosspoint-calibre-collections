@@ -647,7 +647,7 @@ void CollectionsActivity::buildRows(UiScreen& screen) {
   }
 
   props.items = winItems_.data();
-  props.itemsWindowStart = static_cast<uint16_t>(windowStart);
+  props.itemsWindowFirst = static_cast<uint16_t>(windowStart);
   props.itemsWindowCount = static_cast<uint16_t>(winItems_.size());
   screen.list(props);
 }

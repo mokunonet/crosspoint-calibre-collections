@@ -1,6 +1,7 @@
 #include "CollectionsIndex.h"
 
 #include <HalStorage.h>
+#include <LibraryBuilder.h>
 #include <Logging.h>
 #include <algorithm>
 #include <cctype>
