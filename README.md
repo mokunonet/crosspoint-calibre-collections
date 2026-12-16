@@ -3,7 +3,7 @@
 Adds a modular **Collections** shelf directly onto the **[CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)** (`2.1.0`) Home screen for the **Xteink X4 and X3**, paired with a **Calibre Collections Exporter Plugin** (`v1.2.1`) that syncs overlapping book collections from any Calibre column (`#collections`, `#shelves`, `tags`, etc.) over Wi-Fi or to your microSD card.
 
 > [!WARNING]
-> **Hardware Compatibility:** Pre-compiled `gh_release` firmware binaries are strictly for **ESP32-C3 Xteink X4 and X3** devices. Do **not** flash an X3/X4 `.bin` onto ESP32-S3 devices (such as X4Pro, Seeed reTerminal Sticky, or M5PaperMono). Owners of other [CrossPoint-supported devices](https://crosspointreader.com/devices) can compile for their board by changing `platformio_env` in the included 1-click GitHub Actions workflow.
+> **Hardware Compatibility:** Pre-compiled `gh_release` firmware binaries are strictly for **ESP32-C3 Xteink X4 and X3** devices. Do **not** flash an X3/X4 `.bin` onto ESP32-S3 devices (such as X4Pro, X4C, Seeed reTerminal Sticky, or M5PaperMono). Owners of other [CrossPoint-supported devices](https://crosspointreader.com/devices) can compile for their board by changing `platformio_env` in the included 1-click GitHub Actions workflow.
 
 ---
 
