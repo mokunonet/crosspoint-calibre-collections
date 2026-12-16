@@ -56,12 +56,12 @@ void CollectionsActivity::onEnter() {
   ensureLibraryAndCollectionsLoaded();
   rebuildViewModel();
 
-  // Start focused on first collection row when collections exist
-  if (listCount() > 0) {
-    activeNav().selected = 1;
-    activeNav().top = 0;
-    syncAllTabNavs();
-  }
+  // Start focused on the top tab bar ([Back, Toggle, Select, Down]), matching LibraryListActivity
+  groupsCollapsed_ = true;
+  drilledFromCollapsed_ = false;
+  activeNav().selected = 0;
+  activeNav().top = 0;
+  syncAllTabNavs();
 
   lockNextConfirmRelease_ = mappedInput.isPressed(MappedInputManager::Button::Confirm);
   requestUpdate(true);
@@ -126,6 +126,13 @@ void CollectionsActivity::syncAllTabNavs() {
 }
 
 int CollectionsActivity::selectedEntry() const {
+  if (tabsFocused()) {
+    const int top =
+        static_cast<int>(tabNavs.empty() ? 0 : tabNavs[static_cast<size_t>(activeTab())].top);
+    const int count = listCount();
+    if (count <= 0) return 0;
+    return std::clamp(top, 0, count - 1);
+  }
   const int entry = ringPos() - 1;
   return entry < 0 ? 0 : entry;
 }
@@ -267,21 +274,28 @@ void CollectionsActivity::onTabAction(const int index) {
 }
 
 void CollectionsActivity::toggleSortDirection() {
+  const bool wasTabsFocused = tabsFocused();
   sortReverse_ = !sortReverse_;
   rebuildViewModel();
   auto& nav = activeNav();
   nav.top = 0;
-  if (nav.selected > listCount()) nav.selected = listCount();
+  if (wasTabsFocused) {
+    nav.selected = 0;
+  } else if (nav.selected > listCount()) {
+    nav.selected = listCount();
+  }
   syncAllTabNavs();
   requestUpdate();
 }
 
 void CollectionsActivity::toggleGroupMode() {
+  const bool wasTabsFocused = tabsFocused();
   groupsCollapsed_ = !groupsCollapsed_;
+  drilledFromCollapsed_ = false;
   auto& nav = activeNav();
-  nav.selected = listCount() > 0 ? 1 : 0;
+  nav.selected = wasTabsFocused ? 0 : (listCount() > 0 ? 1 : 0);
   nav.top = 0;
-  nav.followOnBuild = true;
+  nav.followOnBuild = !wasTabsFocused;
   syncAllTabNavs();
   requestUpdate();
 }
@@ -294,6 +308,7 @@ void CollectionsActivity::expandSingleGroup(const int collapsedRowIdx) {
   expandedNav_ = activeNav();
   const int bookEntry = groupStartOffsets_[static_cast<size_t>(collapsedRowIdx)];
   groupsCollapsed_ = false;
+  drilledFromCollapsed_ = true;
   auto& nav = activeNav();
   nav.selected = bookEntry + 1;
   nav.top = bookEntry;
@@ -316,7 +331,7 @@ void CollectionsActivity::openSearchKeyboard() {
     query_ = std::get<KeyboardResult>(result.data).text;
     rebuildViewModel();
     auto& nav = activeNav();
-    nav.selected = listCount() > 0 ? 1 : 0;
+    nav.selected = (query_.empty() || listCount() == 0) ? 0 : 1;
     nav.top = 0;
     syncAllTabNavs();
     requestUpdate();
@@ -361,6 +376,7 @@ void CollectionsActivity::onRowLongPress(const int index) {
   if (!groupsCollapsed_ && visibleGroupIndices_.size() > 0) {
     // Long-pressing a book row in expanded view collapses back to collection headers
     groupsCollapsed_ = true;
+    drilledFromCollapsed_ = false;
     uint16_t targetGroupRow = 0;
     for (size_t g = 0; g < groupStartOffsets_.size(); ++g) {
       if (groupStartOffsets_[g] <= index) targetGroupRow = static_cast<uint16_t>(g);
@@ -387,22 +403,41 @@ void CollectionsActivity::onRowLongPress(const int index) {
 
 void CollectionsActivity::handleBackAction() {
   auto& nav = activeNav();
+  if (!tabsFocused()) {
+    if (drilledFromCollapsed_ && !groupsCollapsed_ && !visibleGroupIndices_.empty()) {
+      // Step back from drilled-in folder books to collapsed collection folders first
+      const int cur = selectedEntry();
+      uint16_t targetGroupRow = 0;
+      for (size_t g = 0; g < groupStartOffsets_.size(); ++g) {
+        if (groupStartOffsets_[g] <= cur) targetGroupRow = static_cast<uint16_t>(g);
+      }
+      groupsCollapsed_ = true;
+      drilledFromCollapsed_ = false;
+      nav.reset(targetGroupRow + 1);
+      syncAllTabNavs();
+      requestUpdate();
+      return;
+    }
+    // Keep the current list and scroll viewport while returning focus to the top tabs
+    nav.selected = 0;
+    syncAllTabNavs();
+    requestUpdate();
+    return;
+  }
+
+  // Tabs are focused: clear active search, restore collapsed folders, or exit Home
   if (!query_.empty()) {
     query_.clear();
     rebuildViewModel();
-    nav.selected = listCount() > 0 ? 1 : 0;
+    nav.selected = 0;
     nav.top = 0;
     syncAllTabNavs();
     requestUpdate();
   } else if (!groupsCollapsed_ && !visibleGroupIndices_.empty()) {
-    // Step back from expanded book list to collapsed collection headers
-    const int cur = selectedEntry();
-    uint16_t targetGroupRow = 0;
-    for (size_t g = 0; g < groupStartOffsets_.size(); ++g) {
-      if (groupStartOffsets_[g] <= cur) targetGroupRow = static_cast<uint16_t>(g);
-    }
     groupsCollapsed_ = true;
-    nav.reset(targetGroupRow + 1);
+    drilledFromCollapsed_ = false;
+    nav.selected = 0;
+    nav.top = 0;
     syncAllTabNavs();
     requestUpdate();
   } else {
@@ -427,7 +462,7 @@ bool CollectionsActivity::handleButtons() {
   const int count = listCount();
   if (mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, LONG_PRESS_MS)) {
     if (tabsFocused() && count > 0) {
-      toggleSortDirection();
+      onTabAction(activeTabIndex_);
     } else if (count > 0) {
       onRowLongPress(selectedEntry());
     } else {
@@ -441,7 +476,7 @@ bool CollectionsActivity::handleButtons() {
   }
   if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
     if (tabsFocused()) {
-      onTabAction(activeTabIndex_);
+      stepTab(1);
       return true;
     }
     if (count > 0) activateIndex(selectedEntry());
@@ -458,40 +493,29 @@ void CollectionsActivity::navigateButtons() {
   }
 
   buttonNavigator.onNextPress([this, count] {
+    if (count <= 0) return;
     if (tabsFocused()) {
-      if (activeTabIndex_ + 1 < TAB_SLOTS) {
-        stepTab(1);
-      } else if (count > 0) {
-        moveRingTo(1);
-      } else {
-        stepTab(1);
-      }
-    } else if (count > 0) {
-      if (ringPos() == count) {
-        activeTabIndex_ = 0;
-        moveRingTo(0);
-      } else {
-        moveRingTo(ringPos() + 1);
-      }
+      const int topEntry = std::clamp(static_cast<int>(activeNav().top) + 1, 1, count);
+      moveRingTo(topEntry);
+      syncAllTabNavs();
+    } else {
+      moveRingTo(ringPos() >= count ? 1 : ringPos() + 1);
+      syncAllTabNavs();
     }
   });
 
   buttonNavigator.onPreviousPress([this, count] {
-    if (tabsFocused()) {
-      if (activeTabIndex_ > 0) {
-        stepTab(-1);
-      } else if (count > 0) {
-        moveRingTo(count);
-      } else {
-        stepTab(-1);
-      }
-    } else if (count > 0) {
-      if (ringPos() <= 1) {
-        activeTabIndex_ = TAB_SLOTS - 1;
-        moveRingTo(0);
-      } else {
-        moveRingTo(ringPos() - 1);
-      }
+    if (!navigationStartedOnTabs && count > 0) {
+      moveRingTo(ringPos() <= 1 ? count : ringPos() - 1);
+      syncAllTabNavs();
+    }
+  });
+
+  // Select on the tab bar alters the current tab's option (Sort asc/desc, Group mode, or Search).
+  // Deferring to release lets continuous hold on the tab strip step across tabs cleanly.
+  buttonNavigator.onPreviousRelease([this] {
+    if (navigationStartedOnTabs && tabsFocused()) {
+      onTabAction(activeTabIndex_);
     }
   });
 
@@ -501,6 +525,7 @@ void CollectionsActivity::navigateButtons() {
       stepTab(1);
     } else if (count > 0) {
       moveRingTo(ButtonNavigator::nextPageIndex(selectedEntry(), count, activeNav().pageRows()) + 1);
+      syncAllTabNavs();
     }
   });
 
@@ -510,6 +535,7 @@ void CollectionsActivity::navigateButtons() {
       stepTab(-1);
     } else if (count > 0) {
       moveRingTo(ButtonNavigator::previousPageIndex(selectedEntry(), count, activeNav().pageRows()) + 1);
+      syncAllTabNavs();
     }
   });
 }
@@ -695,10 +721,11 @@ void CollectionsActivity::render(RenderLock&& lock) {
 
 void CollectionsActivity::drawFooter() {
   drawPositionReadout();
-  const bool backGoesHome = groupsCollapsed_ && query_.empty();
+  const bool backGoesHome = tabsFocused() && groupsCollapsed_ && query_.empty();
   const char* backLabel = backGoesHome ? tr(STR_HOME) : tr(STR_BACK);
-  const char* confirmLabel = tabsFocused() ? tr(STR_TOGGLE) : (groupsCollapsed_ ? tr(STR_SELECT) : tr(STR_OPEN));
-  const auto labels = mappedInput.mapLabels(backLabel, confirmLabel, tr(STR_DIR_UP), tr(STR_DIR_DOWN));
+  const char* confirmLabel = tabsFocused() ? tr(STR_TOGGLE) : tr(STR_OPEN);
+  const char* prevLabel = tabsFocused() ? tr(STR_SELECT) : tr(STR_DIR_UP);
+  const auto labels = mappedInput.mapLabels(backLabel, confirmLabel, prevLabel, tr(STR_DIR_DOWN));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 }
 

@@ -62,6 +62,7 @@ class CollectionsActivity final : public UiTabListActivity {
   // true  = displays collection headers only (selecting one drills into / expands that collection)
   // false = displays complete list of books organized under collection section headers
   bool groupsCollapsed_ = true;
+  bool drilledFromCollapsed_ = false;
 
   std::string query_;
   std::string headerTitleBuf_;
