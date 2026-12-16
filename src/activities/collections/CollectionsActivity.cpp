@@ -426,10 +426,12 @@ bool CollectionsActivity::handleCustomInput() {
 bool CollectionsActivity::handleButtons() {
   const int count = listCount();
   if (mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, LONG_PRESS_MS)) {
-    if (tabsFocused()) {
+    if (tabsFocused() && count > 0) {
       toggleSortDirection();
     } else if (count > 0) {
       onRowLongPress(selectedEntry());
+    } else {
+      promptRebuildIndex();
     }
     return true;
   }
@@ -564,11 +566,17 @@ void CollectionsActivity::buildScreen(UiScreen& screen) {
   buildTabBar(screen);
 
   if (!collectionsIndex_.stats().fileFound) {
-    screen.centeredText("No .crosspoint/collections.tsv found on SD card.");
+    screen.centeredText("No .crosspoint/collections.tsv (or /collections.tsv) found on SD card.");
     return;
   }
   if (listCount() == 0) {
-    screen.centeredText(query_.empty() ? tr(STR_LIBRARY_EMPTY) : tr(STR_LIBRARY_NO_RESULTS));
+    if (!query_.empty()) {
+      screen.centeredText(tr(STR_LIBRARY_NO_RESULTS));
+    } else if (collectionsIndex_.stats().skippedUnindexed > 0) {
+      screen.centeredText("collections.tsv loaded, but 0 book paths matched Library. Hold Confirm to rebuild.");
+    } else {
+      screen.centeredText(tr(STR_LIBRARY_EMPTY));
+    }
     return;
   }
   buildRows(screen);

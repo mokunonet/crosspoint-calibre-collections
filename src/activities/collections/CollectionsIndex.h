@@ -27,6 +27,7 @@ struct CollectionGroup {
 };
 
 struct LoadStats {
+  const char* resolvedPath = nullptr;
   uint16_t validEntries = 0;
   uint16_t skippedUnindexed = 0;
   uint16_t malformedLines = 0;

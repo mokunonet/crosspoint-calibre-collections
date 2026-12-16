@@ -129,20 +129,50 @@ LoadStats CollectionsIndex::loadFromSd(library::LibraryIndexFile& clxIndex) {
     clxIndex.close();
   }
 
-  // Step 2: Stream collections.tsv from SD card in bounded stack RAM
-  if (!Storage.exists(kDefaultCollectionsPath)) {
-    stats_.fileFound = false;
-    if (wasClxOpen) clxIndex.open(library::libraryIndexPath());
-    return stats_;
-  }
+  // Step 2: Locate collections stream on SD card across standard & fallback paths
+  // (handles /.crosspoint/collections.tsv, SD root /collections.tsv from Web UI uploads,
+  // accidental /.crosspoint/.crosspoint/ nesting, Windows .tsv.txt extensions, and .jsonl)
+  static constexpr const char* kCandidatePaths[] = {
+      kDefaultCollectionsPath,
+      "/.crosspoint/collections.tsv",
+      "/collections.tsv",
+      "/.crosspoint/.crosspoint/collections.tsv",
+      "/.crosspoint/collections.tsv.txt",
+      "/collections.tsv.txt",
+      "/.crosspoint/collections.jsonl",
+      "/collections.jsonl",
+      "/.crosspoint/.crosspoint/collections.jsonl",
+  };
 
   HalFile file;
-  if (!Storage.openFileForRead("COL", kDefaultCollectionsPath, file)) {
+  const char* matchedPath = nullptr;
+  for (size_t cIdx = 0; cIdx < sizeof(kCandidatePaths) / sizeof(kCandidatePaths[0]); ++cIdx) {
+    const char* candidate = kCandidatePaths[cIdx];
+    bool duplicate = false;
+    for (size_t prev = 0; prev < cIdx; ++prev) {
+      if (std::strcmp(kCandidatePaths[prev], candidate) == 0) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) continue;
+
+    if (Storage.openFileForRead("COL", candidate, file)) {
+      if (!file.isDirectory()) {
+        matchedPath = candidate;
+        break;
+      }
+      file.close();
+    }
+  }
+
+  if (!matchedPath) {
     stats_.fileFound = false;
     if (wasClxOpen) clxIndex.open(library::libraryIndexPath());
     return stats_;
   }
   stats_.fileFound = true;
+  stats_.resolvedPath = matchedPath;
 
   char lineBuf[kLineBufferBytes];
   size_t pos = 0;
@@ -153,6 +183,13 @@ LoadStats CollectionsIndex::loadFromSd(library::LibraryIndexFile& clxIndex) {
       buf[--len] = '\0';
     }
     size_t start = 0;
+    // Strip optional UTF-8 BOM (EF BB BF) saved by Windows Notepad
+    if (len >= 3 &&
+        static_cast<unsigned char>(buf[0]) == 0xEF &&
+        static_cast<unsigned char>(buf[1]) == 0xBB &&
+        static_cast<unsigned char>(buf[2]) == 0xBF) {
+      start = 3;
+    }
     while (start < len && buf[start] == ' ') ++start;
     if (start >= len || buf[start] == '#') return;
 
