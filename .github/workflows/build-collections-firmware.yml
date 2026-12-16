@@ -59,6 +59,15 @@ jobs:
             "cryptography>=45.0.3" "certifi>=2025.8.3" "ecdsa>=0.19.1" "bitstring>=4.3.1" \
             "reedsolo>=1.5.3,<1.8" "esp-idf-size>=2.0.0" "esp-coredump>=1.14.0"
 
+      - name: Cache PlatformIO toolchain & rebuilt ESP-IDF Arduino core
+        uses: actions/cache@v6
+        with:
+          path: ~/.platformio
+          key: pio-x4-${{ runner.os }}-${{ inputs.platformio_env || 'gh_release' }}-${{ hashFiles('crosspoint-src/platformio.ini', 'crosspoint-src/scripts/patch_pioarduino_cache.py') }}
+          restore-keys: |
+            pio-x4-${{ runner.os }}-${{ inputs.platformio_env || 'gh_release' }}-
+            pio-x4-${{ runner.os }}-
+
       - name: Apply modular CollectionsActivity source & Home screen hook
         run: |
           set -euo pipefail
@@ -89,8 +98,8 @@ jobs:
           uv pip install --python ~/.platformio/penv/bin/python "pioarduino==6.1.19"
           ~/.platformio/penv/bin/pio --version
 
-          echo "Compiling CrossPoint firmware (${TARGET_ENV})..."
-          CROSSPOINT_RC_HASH="$(git rev-parse --short=7 HEAD)" pio run -e "${TARGET_ENV}" -j1
+          echo "Compiling CrossPoint firmware (${TARGET_ENV}) across all runner cores..."
+          CROSSPOINT_RC_HASH="$(git rev-parse --short=7 HEAD)" pio run -e "${TARGET_ENV}"
 
           CLEAN_VER="${RAW_VER#v}"
           mkdir -p ../dist-firmware
