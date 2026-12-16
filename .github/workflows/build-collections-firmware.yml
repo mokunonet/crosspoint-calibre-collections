@@ -4,68 +4,103 @@ on:
   workflow_dispatch:
     inputs:
       crosspoint_version:
-        description: "CrossPoint release tag or branch to patch (e.g. v2.1.0)"
+        description: "CrossPoint release tag or branch (e.g. 2.1.0 — note: tags >= 2.0.0 have no 'v')"
         required: true
-        default: "v2.1.0"
+        default: "2.1.0"
       platformio_env:
-        description: "PlatformIO target board environment (Xteink X4 original / X3 shared)"
+        description: "PlatformIO env in platformio.ini (gh_release = official Xteink X3/X4 release)"
         required: true
-        default: "xteink_x4"
+        default: "gh_release"
 
 jobs:
   compile-firmware:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout your Collections Patch Bundle repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           path: patch-bundle
 
-      - name: Clone official crosspoint-reader (${{ inputs.crosspoint_version || 'v2.1.0' }})
+      - name: Clone official crosspoint-reader (2.1.0) with FreeInk submodules
+        env:
+          INPUT_REF: ${{ inputs.crosspoint_version || '2.1.0' }}
         run: |
-          git clone --depth 1 --branch "${{ inputs.crosspoint_version || 'v2.1.0' }}" \
+          set -euo pipefail
+          STRIPPED="${INPUT_REF#v}"
+          echo "Resolving CrossPoint ref for '${INPUT_REF}'..."
+          if git ls-remote --exit-code https://github.com/crosspoint-reader/crosspoint-reader.git "${STRIPPED}" >/dev/null 2>&1; then
+            RESOLVED_REF="${STRIPPED}"
+          elif git ls-remote --exit-code https://github.com/crosspoint-reader/crosspoint-reader.git "v${STRIPPED}" >/dev/null 2>&1; then
+            RESOLVED_REF="v${STRIPPED}"
+          else
+            RESOLVED_REF="${INPUT_REF}"
+          fi
+          echo "Cloning crosspoint-reader ref: ${RESOLVED_REF} (with submodules)"
+          git clone --depth 1 --branch "${RESOLVED_REF}" --recurse-submodules --shallow-submodules \
             https://github.com/crosspoint-reader/crosspoint-reader.git crosspoint-src
 
-      - name: Set up Python & PlatformIO
-        uses: actions/setup-python@v5
+      - name: Set up Python 3.13 (Node 24 runner action)
+        uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
+          python-version: "3.13"
 
-      - name: Install PlatformIO Core
+      - name: Install uv package manager
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "latest"
+          enable-cache: false
+
+      - name: Install CrossPoint pinned pioarduino Core (v6.1.19) & build deps
         run: |
-          pip install --upgrade pip
-          pip install -U platformio
+          set -euo pipefail
+          uv pip install --system -U https://github.com/pioarduino/platformio-core/archive/refs/tags/v6.1.19.zip
+          uv pip install --system -U "littlefs-python>=0.16.0" "fatfs-ng>=0.1.14" "pyyaml>=6.0.2" \
+            "rich-click>=1.8.6" "zopfli>=0.2.2" "intelhex>=2.3.0" "rich>=14.0.0" "urllib3<2" \
+            "cryptography>=45.0.3" "certifi>=2025.8.3" "ecdsa>=0.19.1" "bitstring>=4.3.1" \
+            "reedsolo>=1.5.3,<1.8" "esp-idf-size>=2.0.0" "esp-coredump>=1.14.0"
 
       - name: Apply modular CollectionsActivity source & Home screen hook
         run: |
-          python3 patch-bundle/scripts/apply_collections_patch.py \
-            --firmware-root crosspoint-src \
-            --bundle-root patch-bundle
-
-      - name: Compile ESP32-C3 firmware.bin for Xteink X4 / X3
-        working-directory: crosspoint-src
-        run: |
-          TARGET_ENV="${{ inputs.platformio_env || 'xteink_x4' }}"
-          if ! pio project config | grep -q "env:${TARGET_ENV}"; then
-            echo "Detected alternate env name in platformio.ini; selecting first matching X4/ESP32-C3 env..."
-            TARGET_ENV=$(python3 -c "
-          import configparser
-          c = configparser.ConfigParser()
-          c.read('platformio.ini')
-          envs = [s[4:] for s in c.sections() if s.startswith('env:')]
-          pick = next((e for e in envs if 'x4' in e.lower() and 'pro' not in e.lower() and 'classic' not in e.lower()), envs[0])
-          print(pick)
-          ")
+          set -euo pipefail
+          SCRIPT_PATH=$(find patch-bundle -name "apply_collections_patch.py" -print -quit)
+          if [ -z "$SCRIPT_PATH" ]; then
+            echo "ERROR: Could not find scripts/apply_collections_patch.py in your repository. Make sure you uploaded the unzipped bundle folders (src, scripts, patches) to your repository Code tab!"
+            exit 1
           fi
-          echo "Building PlatformIO environment: ${TARGET_ENV}"
-          pio run -e "${TARGET_ENV}"
+          BUNDLE_DIR=$(dirname "$(dirname "$SCRIPT_PATH")")
+          echo "Found bundle root at: $BUNDLE_DIR"
+          python3 "$SCRIPT_PATH" \
+            --firmware-root crosspoint-src \
+            --bundle-root "$BUNDLE_DIR"
+
+      - name: Pin pioarduino inside PlatformIO penv & compile ESP32-C3 firmware.bin
+        working-directory: crosspoint-src
+        env:
+          RAW_ENV: ${{ inputs.platformio_env || 'gh_release' }}
+          RAW_VER: ${{ inputs.crosspoint_version || '2.1.0' }}
+        run: |
+          set -euo pipefail
+          TARGET_ENV="$RAW_ENV"
+          if [ "$TARGET_ENV" = "xteink_x4" ] || [ "$TARGET_ENV" = "x3-x4" ]; then
+            TARGET_ENV="gh_release"
+          fi
+          echo "Installing packages for PlatformIO environment: ${TARGET_ENV}"
+          pio pkg install -e "${TARGET_ENV}"
+          uv pip install --python ~/.platformio/penv/bin/python "pioarduino==6.1.19"
+          ~/.platformio/penv/bin/pio --version
+
+          echo "Compiling CrossPoint firmware (${TARGET_ENV})..."
+          CROSSPOINT_RC_HASH="$(git rev-parse --short=7 HEAD)" pio run -e "${TARGET_ENV}" -j1
+
+          CLEAN_VER="${RAW_VER#v}"
           mkdir -p ../dist-firmware
-          cp ".pio/build/${TARGET_ENV}/firmware.bin" "../dist-firmware/crosspoint-${{ inputs.crosspoint_version || 'v2.1.0' }}-${TARGET_ENV}-collections.bin"
+          cp ".pio/build/${TARGET_ENV}/firmware.bin" "../dist-firmware/crosspoint-${CLEAN_VER}-x3-x4-collections.bin"
           cp ".pio/build/${TARGET_ENV}/firmware.bin" "../dist-firmware/firmware.bin"
 
       - name: Upload compiled firmware.bin artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: crosspoint-x4-x3-collections-firmware
           path: dist-firmware/*.bin
           if-no-files-found: error
+          compression-level: 0
