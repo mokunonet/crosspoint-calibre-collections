@@ -1,340 +1,703 @@
 #include "CollectionsActivity.h"
 
+#include <BoardConfig.h>
+#include <FreeInkUIIcon.h>
+#include <GfxRenderer.h>
+#include <HalStorage.h>
+#include <I18n.h>
+#include <LibraryBuilder.h>
+#include <LibraryText.h>
+#include <Logging.h>
+#include <Memory.h>
 #include <algorithm>
-#include <cctype>
+#include <cstdio>
 
-#include "SdMan.h"
-#include "activities/ActivityManager.h"
-#include "LibraryIndex/LibraryIndexFile.h"
-#if XPCOL_USE_THEME_MANAGER
-#include "ui/ThemeManager.h"
-#endif
+#include "CrossPointSettings.h"
+#include "MappedInputManager.h"
+#include "RecentBooksStore.h"
+#include "activities/util/KeyboardEntryActivity.h"
+#include "components/UITheme.h"
+#include "components/icons/headerIcons.h"
+#include "components/icons/listIcons.h"
+#include "fontIds.h"
 
-namespace crosspoint::collections {
+namespace fui = freeink::ui;
 
 namespace {
-bool containsCaseInsensitive(const std::string& haystack, const std::string& needle) {
-  if (needle.empty()) return true;
-  auto it = std::search(
-      haystack.begin(), haystack.end(),
-      needle.begin(), needle.end(),
-      [](char a, char b) {
-        return std::tolower(static_cast<unsigned char>(a)) ==
-               std::tolower(static_cast<unsigned char>(b));
-      });
-  return it != haystack.end();
+
+constexpr int SIDE_PADDING = 12;
+constexpr unsigned long LONG_PRESS_MS = 1000;
+
+constexpr int SORT_TAB = 0;
+constexpr int GROUP_TAB = 1;
+constexpr int SEARCH_TAB = 2;
+constexpr int TAB_SLOTS = 3;
+
+int bottomCornerClearance() {
+  const auto& board = BoardConfig::ACTIVE;
+  return board.bottomCornerRadius != 0 ? board.bottomCornerRadius : board.cornerRadius;
 }
+
 }  // namespace
 
-CollectionsActivity::CollectionsActivity(ActivityManager& manager)
-    : Activity(manager) {}
+CollectionsActivity::CollectionsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
+    : UiTabListActivity("Collections", renderer, mappedInput, true) {
+  tabPillMaxPad = 16;
+}
 
 void CollectionsActivity::onEnter() {
-  index_.loadFromSd();
-  rebuildVisibleRows();
-}
+  RenderLock lock(*this);
+  UiTabListActivity::onEnter();
+  app.on(ACTION_REBUILD, &CollectionsActivity::rebuildActionTrampoline, this);
+  app.on(ACTION_BACK, &CollectionsActivity::backActionTrampoline, this);
 
-void CollectionsActivity::rebuildVisibleRows() {
-  visibleRows_.clear();
+  if (RECENT_BOOKS.pruneMissing()) RECENT_BOOKS.saveToFile();
 
-  std::vector<CollectionGroup> orderedGroups = index_.groups();
-  if (sortReverse_) {
-    std::reverse(orderedGroups.begin(), orderedGroups.end());
+  ensureLibraryAndCollectionsLoaded();
+  rebuildViewModel();
+
+  // Start focused on first collection row when collections exist
+  if (listCount() > 0) {
+    activeNav().selected = 1;
+    activeNav().top = 0;
+    syncAllTabNavs();
   }
 
-  // Drill-down mode inside a single selected collection
-  if (!activeDrilldownCollection_.empty()) {
-    for (auto& g : orderedGroups) {
-      if (CollectionsIndex::pathsEqual(g.name, activeDrilldownCollection_)) {
-        auto books = g.books;
-        if (sortReverse_) std::reverse(books.begin(), books.end());
-        for (const auto& b : books) {
-          if (!containsCaseInsensitive(b.displayTitle, searchQuery_) &&
-              !containsCaseInsensitive(b.displayAuthor, searchQuery_)) {
-            continue;
-          }
-          visibleRows_.push_back(FlatRow{false, g.name, books.size(), b});
-        }
-        break;
-      }
+  lockNextConfirmRelease_ = mappedInput.isPressed(MappedInputManager::Button::Confirm);
+  requestUpdate(true);
+}
+
+void CollectionsActivity::onExit() {
+  clxIndex_.close();
+  Activity::onExit();
+}
+
+bool CollectionsActivity::ensureLibraryAndCollectionsLoaded() {
+  const bool readMetadata = SETTINGS.libraryUseMetadata != 0;
+  const bool rebuildNeeded = library::isLibraryIndexDirty() ||
+                             !clxIndex_.open(library::libraryIndexPath()) ||
+                             clxIndex_.header().metadataEnabled != readMetadata;
+  if (rebuildNeeded) {
+    clxIndex_.close();
+    GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILDING));
+    rebuildLibraryIndex();
+    if (!clxIndex_.open(library::libraryIndexPath())) {
+      LOG_ERR("COL", "cannot open library.idx");
     }
-  } else if (groupMode_ == GroupDisplayMode::HeadersOnly) {
-    // Behaves like CrossPoint Authors collapsed headers: displays collection headers + counts
-    for (const auto& g : orderedGroups) {
-      bool groupMatches = containsCaseInsensitive(g.name, searchQuery_);
-      size_t matchingBooks = 0;
-      for (const auto& b : g.books) {
-        if (groupMatches ||
-            containsCaseInsensitive(b.displayTitle, searchQuery_) ||
-            containsCaseInsensitive(b.displayAuthor, searchQuery_)) {
-          matchingBooks++;
-        }
+  }
+
+  collectionsIndex_.loadFromSd(clxIndex_);
+  return collectionsIndex_.stats().fileFound;
+}
+
+bool CollectionsActivity::rebuildLibraryIndex() {
+  library::BuildStats stats;
+  return library::buildLibraryIndex("/", stats, SETTINGS.libraryUseMetadata != 0);
+}
+
+void CollectionsActivity::promptRebuildIndex() {
+  RenderLock lock(*this);
+  GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILDING));
+  clxIndex_.close();
+  rebuildLibraryIndex();
+  if (!clxIndex_.open(library::libraryIndexPath())) {
+    LOG_ERR("COL", "cannot reopen library.idx");
+  }
+  collectionsIndex_.loadFromSd(clxIndex_);
+  rebuildViewModel();
+  auto& nav = activeNav();
+  const int count = listCount();
+  nav.selected = count == 0 ? 0 : std::min(static_cast<int>(nav.selected), count);
+  nav.followOnBuild = true;
+  syncAllTabNavs();
+  requestUpdate(true);
+}
+
+void CollectionsActivity::swallowHeldReleases() {
+  lockNextConfirmRelease_ = mappedInput.isPressed(MappedInputManager::Button::Confirm);
+  lockNextBackRelease_ = mappedInput.isPressed(MappedInputManager::Button::Back);
+}
+
+void CollectionsActivity::syncAllTabNavs() {
+  const auto cur = activeNav();
+  for (auto& tn : tabNavs) {
+    tn = cur;
+  }
+}
+
+int CollectionsActivity::selectedEntry() const {
+  const int entry = ringPos() - 1;
+  return entry < 0 ? 0 : entry;
+}
+
+bool CollectionsActivity::resolveEntryDetails(const FlatBookEntry& item, std::string& title,
+                                              std::string& author, std::string& fullPath,
+                                              std::string* fileName) {
+  title.clear();
+  author.clear();
+  fullPath.clear();
+  if (fileName) fileName->clear();
+
+  const auto& groups = collectionsIndex_.groups();
+  if (item.groupIdx >= groups.size()) return false;
+  const auto& group = groups[item.groupIdx];
+  if (item.entryIdx >= group.entries.size()) return false;
+  const auto& ref = group.entries[item.entryIdx];
+
+  if (ref.clxOrdinal != 0xFFFF && clxIndex_.isOpen()) {
+    library::ClixRecord record{};
+    if (clxIndex_.readRecord(ref.clxOrdinal, record)) {
+      clxIndex_.readPath(record, fullPath);
+      if (!clxIndex_.readAuthor(record, author)) author.clear();
+      if (!clxIndex_.readTitle(record, title) || title.empty()) {
+        clxIndex_.readName(record, title);
       }
-      if (!searchQuery_.empty() && matchingBooks == 0) continue;
-      visibleRows_.push_back(FlatRow{true, g.name, searchQuery_.empty() ? g.books.size() : matchingBooks, {}});
+      if (fileName) clxIndex_.readName(record, *fileName);
     }
   } else {
-    // GroupDisplayMode::ExpandedUnderHeaders: complete list of books organized by collection headers
-    for (const auto& g : orderedGroups) {
-      auto books = g.books;
-      if (sortReverse_) std::reverse(books.begin(), books.end());
+    fullPath = ref.fallbackPath;
+    const size_t slash = fullPath.find_last_of('/');
+    title = (slash != std::string::npos) ? fullPath.substr(slash + 1) : fullPath;
+    if (fileName) *fileName = title;
+  }
 
-      std::vector<CollectionBookRef> filtered;
-      for (const auto& b : books) {
-        if (containsCaseInsensitive(g.name, searchQuery_) ||
-            containsCaseInsensitive(b.displayTitle, searchQuery_) ||
-            containsCaseInsensitive(b.displayAuthor, searchQuery_)) {
-          filtered.push_back(b);
-        }
+  if (title.empty()) title = tr(STR_LIBRARY_UNKNOWN_TITLE);
+  return true;
+}
+
+void CollectionsActivity::rebuildViewModel() {
+  flatEntries_.clear();
+  groupStartOffsets_.clear();
+  visibleGroupIndices_.clear();
+  visibleGroupCounts_.clear();
+
+  headerTitleBuf_ = query_.empty() ? std::string("Collections") : ("“" + query_ + "”");
+  const std::string needle = query_.empty() ? std::string() : library::fold(query_);
+
+  const auto& groups = collectionsIndex_.groups();
+  const size_t groupTotal = groups.size();
+
+  std::vector<uint16_t> groupOrder;
+  groupOrder.reserve(groupTotal);
+  for (uint16_t i = 0; i < groupTotal; ++i) groupOrder.push_back(i);
+  if (sortReverse_) std::reverse(groupOrder.begin(), groupOrder.end());
+
+  std::string title;
+  std::string author;
+  std::string path;
+
+  for (const uint16_t gIdx : groupOrder) {
+    const auto& group = groups[gIdx];
+    const bool groupNameMatches =
+        !needle.empty() && library::matchesQuery(library::fold(group.name), needle);
+
+    std::vector<uint16_t> entryOrder;
+    entryOrder.reserve(group.entries.size());
+    for (uint16_t eIdx = 0; eIdx < group.entries.size(); ++eIdx) entryOrder.push_back(eIdx);
+    if (sortReverse_) std::reverse(entryOrder.begin(), entryOrder.end());
+
+    uint16_t matchedInGroup = 0;
+    const uint16_t startOffset = static_cast<uint16_t>(flatEntries_.size());
+
+    for (const uint16_t eIdx : entryOrder) {
+      const FlatBookEntry candidate{gIdx, eIdx};
+      if (!needle.empty() && !groupNameMatches) {
+        if (!resolveEntryDetails(candidate, title, author, path)) continue;
+        const bool hit = library::matchesQuery(library::fold(title), needle) ||
+                         (!author.empty() && library::matchesQuery(library::fold(author), needle));
+        if (!hit) continue;
       }
-      if (filtered.empty()) continue;
-
-      visibleRows_.push_back(FlatRow{true, g.name, filtered.size(), {}});
-      for (const auto& b : filtered) {
-        visibleRows_.push_back(FlatRow{false, g.name, filtered.size(), b});
-      }
+      flatEntries_.push_back(candidate);
+      matchedInGroup++;
     }
-  }
 
-  if (cursorIndex_ >= visibleRows_.size()) {
-    cursorIndex_ = visibleRows_.empty() ? 0 : visibleRows_.size() - 1;
-  }
-}
-
-void CollectionsActivity::handleActivateTab(HeaderTab tab) {
-  focusedTab_ = tab;
-  switch (tab) {
-    case HeaderTab::Sort:
-      sortReverse_ = !sortReverse_;
-      rebuildVisibleRows();
-      break;
-    case HeaderTab::Group:
-      if (!activeDrilldownCollection_.empty()) {
-        activeDrilldownCollection_.clear();
-      } else {
-        groupMode_ = (groupMode_ == GroupDisplayMode::HeadersOnly)
-                         ? GroupDisplayMode::ExpandedUnderHeaders
-                         : GroupDisplayMode::HeadersOnly;
-      }
-      cursorIndex_ = 0;
-      scrollOffset_ = 0;
-      rebuildVisibleRows();
-      break;
-    case HeaderTab::Search:
-      searchKeyboardOpen_ = true;
-      activityManager_.openOnScreenKeyboard(
-          "Filter Collections",
-          searchQuery_,
-          [this](const std::string& submitted) {
-            searchQuery_ = submitted;
-            searchKeyboardOpen_ = false;
-            cursorIndex_ = 0;
-            scrollOffset_ = 0;
-            rebuildVisibleRows();
-          });
-      break;
-  }
-}
-
-void CollectionsActivity::handleSelectRow(const FlatRow& row) {
-  if (row.isCollectionHeader) {
-    if (groupMode_ == GroupDisplayMode::HeadersOnly) {
-      activeDrilldownCollection_ = row.collectionName;
-      cursorIndex_ = 0;
-      scrollOffset_ = 0;
-      rebuildVisibleRows();
-    }
-    return;
-  }
-  tryOpenBookSafely(row.book);
-}
-
-void CollectionsActivity::tryOpenBookSafely(const CollectionBookRef& book) {
-  // Layer 2 Integrity Guard: Verify physical file existence on SD card right before opening
-  if (!SdMan.exists(book.sdPath.c_str())) {
-    showMissingFileModal_ = true;
-    missingFilePath_ = book.sdPath;
-    return;
-  }
-  activityManager_.openBookByPath(book.sdPath.c_str());
-}
-
-void CollectionsActivity::onButtonEvent(ButtonId button, ButtonAction action) {
-  if (action != ButtonAction::ShortPress && action != ButtonAction::LongPress) return;
-
-  if (showMissingFileModal_) {
-    if (button == ButtonId::Confirm || button == ButtonId::Back) {
-      showMissingFileModal_ = false;
-      missingFilePath_.clear();
-    }
-    return;
-  }
-
-  if (button == ButtonId::Back) {
-    if (!searchQuery_.empty() && action == ButtonAction::LongPress) {
-      searchQuery_.clear();
-      rebuildVisibleRows();
-      return;
-    }
-    if (!activeDrilldownCollection_.empty()) {
-      activeDrilldownCollection_.clear();
-      cursorIndex_ = 0;
-      scrollOffset_ = 0;
-      rebuildVisibleRows();
-      return;
-    }
-    activityManager_.popActivity();
-    return;
-  }
-
-  if (focusInTabBar_) {
-    if (button == ButtonId::Up) {
-      uint8_t idx = (static_cast<uint8_t>(focusedTab_) + 2) % 3;
-      focusedTab_ = static_cast<HeaderTab>(idx);
-    } else if (button == ButtonId::Down) {
-      if (focusedTab_ == HeaderTab::Search && !visibleRows_.empty()) {
-        focusInTabBar_ = false;
-        cursorIndex_ = 0;
-      } else {
-        uint8_t idx = (static_cast<uint8_t>(focusedTab_) + 1) % 3;
-        focusedTab_ = static_cast<HeaderTab>(idx);
-      }
-    } else if (button == ButtonId::Confirm) {
-      handleActivateTab(focusedTab_);
-    }
-    return;
-  }
-
-  // Main list navigation
-  if (button == ButtonId::Up) {
-    if (cursorIndex_ > 0) {
-      cursorIndex_--;
-    } else {
-      focusInTabBar_ = true;
-    }
-  } else if (button == ButtonId::Down) {
-    if (cursorIndex_ + 1 < visibleRows_.size()) {
-      cursorIndex_++;
-    }
-  } else if (button == ButtonId::Confirm) {
-    if (action == ButtonAction::LongPress) {
-      // Quick shortcut: Long-press Confirm cycles Sort / Group tabs
-      handleActivateTab(HeaderTab::Sort);
-    } else if (cursorIndex_ < visibleRows_.size()) {
-      handleSelectRow(visibleRows_[cursorIndex_]);
+    if (matchedInGroup > 0) {
+      groupStartOffsets_.push_back(startOffset);
+      visibleGroupIndices_.push_back(gIdx);
+      visibleGroupCounts_.push_back(matchedInGroup);
     }
   }
 }
 
-void CollectionsActivity::onRender(DisplayRenderer& display) {
-#if XPCOL_USE_THEME_MANAGER
-  const auto& theme = ThemeManager::current();
-  const int16_t radius = theme.cardCornerRadius > 0 ? theme.cardCornerRadius : LyraExtendedMetrics::kCornerRadius;
-  const int16_t margin = theme.outerMargin > 0 ? theme.outerMargin : LyraExtendedMetrics::kOuterMargin;
-  const uint16_t fg = theme.foregroundColor;
-  const uint16_t bg = theme.backgroundColor;
-#else
-  const int16_t radius = LyraExtendedMetrics::kCornerRadius;
-  const int16_t margin = LyraExtendedMetrics::kOuterMargin;
-  const uint16_t fg = 0x0000;
-  const uint16_t bg = 0xFFFF;
-#endif
+int CollectionsActivity::listCount() const {
+  if (groupsCollapsed_) return static_cast<int>(visibleGroupIndices_.size());
+  return static_cast<int>(flatEntries_.size());
+}
 
-  display.fillScreen(bg);
-  const int16_t w = display.width();
-  const int16_t h = display.height();
+int CollectionsActivity::tabCount() const { return TAB_SLOTS; }
 
-  // Title header matching CrossPoint Library formatting
-  std::string titleText = activeDrilldownCollection_.empty()
-                              ? "Collections"
-                              : activeDrilldownCollection_;
-  display.drawHeaderBar(titleText.c_str(), margin);
+int CollectionsActivity::activeTab() const { return activeTabIndex_; }
 
-  // 3-Column Tab Bar: [Sort ▲/▼ | Group | Search]
-  const int16_t tabY = 28;
-  const int16_t tabH = LyraExtendedMetrics::kTabBarHeight;
-  const int16_t tabW = (w - margin * 2) / 3;
+const char* CollectionsActivity::tabLabel(const int index) const {
+  if (index == SORT_TAB) return "Sort";
+  if (index == GROUP_TAB) return "Group";
+  return "Search";
+}
 
-  const char* sortLabel = sortReverse_ ? "Sort ▼" : "Sort ▲";
-  const char* groupLabel = (groupMode_ == GroupDisplayMode::ExpandedUnderHeaders) ? "Group: All" : "Group";
-  std::string searchLabel = searchQuery_.empty() ? "Search" : ("Search: " + searchQuery_);
+fui::TabIndicator CollectionsActivity::tabIndicator(const int index) const {
+  if (index == SORT_TAB) {
+    return sortReverse_ ? fui::TabIndicator::Down : fui::TabIndicator::Up;
+  }
+  return fui::TabIndicator::None;
+}
 
-  const char* labels[3] = {sortLabel, groupLabel, searchLabel.c_str()};
-  for (uint8_t i = 0; i < 3; ++i) {
-    bool isFocused = focusInTabBar_ && (static_cast<uint8_t>(focusedTab_) == i);
-    int16_t x = margin + i * tabW;
-    if (isFocused) {
-      display.fillRoundRect(x, tabY, tabW - 2, tabH, radius, fg);
-      display.drawCenteredText(labels[i], x, tabY, tabW - 2, tabH, bg);
-    } else {
-      display.drawRoundRect(x, tabY, tabW - 2, tabH, radius, fg);
-      display.drawCenteredText(labels[i], x, tabY, tabW - 2, tabH, fg);
-    }
+void CollectionsActivity::stepTab(const int direction) {
+  const auto prevTop = activeNav().top;
+  activeTabIndex_ = (activeTabIndex_ + (direction > 0 ? 1 : TAB_SLOTS - 1)) % TAB_SLOTS;
+  auto& nav = activeNav();
+  nav.selected = 0;
+  nav.top = prevTop;
+  syncAllTabNavs();
+  requestUpdate();
+}
+
+void CollectionsActivity::onTabAction(const int index) {
+  app.clearTapFlash();
+  if (index < 0 || index >= TAB_SLOTS) return;
+  const auto prevNav = activeNav();
+  activeTabIndex_ = index;
+  activeNav() = prevNav;
+  if (index == SORT_TAB) {
+    toggleSortDirection();
+  } else if (index == GROUP_TAB) {
+    toggleGroupMode();
+  } else if (index == SEARCH_TAB) {
+    openSearchKeyboard();
+  }
+}
+
+void CollectionsActivity::toggleSortDirection() {
+  sortReverse_ = !sortReverse_;
+  rebuildViewModel();
+  auto& nav = activeNav();
+  nav.top = 0;
+  if (nav.selected > listCount()) nav.selected = listCount();
+  syncAllTabNavs();
+  requestUpdate();
+}
+
+void CollectionsActivity::toggleGroupMode() {
+  groupsCollapsed_ = !groupsCollapsed_;
+  auto& nav = activeNav();
+  nav.selected = listCount() > 0 ? 1 : 0;
+  nav.top = 0;
+  nav.followOnBuild = true;
+  syncAllTabNavs();
+  requestUpdate();
+}
+
+void CollectionsActivity::expandSingleGroup(const int collapsedRowIdx) {
+  if (!groupsCollapsed_ || collapsedRowIdx < 0 ||
+      collapsedRowIdx >= static_cast<int>(groupStartOffsets_.size())) {
+    return;
+  }
+  expandedNav_ = activeNav();
+  const int bookEntry = groupStartOffsets_[static_cast<size_t>(collapsedRowIdx)];
+  groupsCollapsed_ = false;
+  auto& nav = activeNav();
+  nav.selected = bookEntry + 1;
+  nav.top = bookEntry;
+  nav.followOnBuild = true;
+  syncAllTabNavs();
+  requestUpdate();
+}
+
+void CollectionsActivity::openSearchKeyboard() {
+  app.clearTapFlash();
+  auto keyboard = makeUniqueNoThrow<KeyboardEntryActivity>(
+      renderer, mappedInput, tr(STR_LIBRARY_SEARCH), query_, 48, InputType::Text);
+  if (!keyboard) {
+    LOG_ERR("COL", "OOM: search keyboard");
+    return;
+  }
+  startActivityForResult(std::move(keyboard), [this](const ActivityResult& result) {
+    swallowHeldReleases();
+    if (result.isCancelled) return;
+    query_ = std::get<KeyboardResult>(result.data).text;
+    rebuildViewModel();
+    auto& nav = activeNav();
+    nav.selected = listCount() > 0 ? 1 : 0;
+    nav.top = 0;
+    syncAllTabNavs();
+    requestUpdate();
+  });
+}
+
+void CollectionsActivity::openBookSafely(const std::string& path, const std::string& title) {
+  // Layer 2 Crash Guard: Verify physical file existence on SD card right before launching Reader
+  if (path.empty() || !Storage.exists(path.c_str())) {
+    const char* OPTIONS[] = {tr(STR_BACK), tr(STR_LIBRARY_REBUILD)};
+    const std::string body =
+        (title.empty() ? std::string("Missing file: ") : (title + "\n")) + path;
+    app.clearTapFlash();
+    optionPopup_.showMessage("Book Missing on SD Card", body.c_str(), OPTIONS, 2, 0,
+                             [this](const int choice) {
+                               swallowHeldReleases();
+                               if (choice == 1) promptRebuildIndex();
+                             });
+    requestUpdate();
+    return;
   }
 
-  // Render rows or empty state
-  const int16_t listTop = tabY + tabH + 8;
-  const int16_t footerH = (index_.stats().skippedUnindexed > 0) ? 22 : 16;
-  const int16_t availH = h - listTop - footerH;
-  const size_t rowsPerPage = std::max<size_t>(1, availH / LyraExtendedMetrics::kRowHeight);
+  app.clearTapFlash();
+  clxIndex_.close();
+  onSelectBook(path);
+}
 
-  if (cursorIndex_ < scrollOffset_) scrollOffset_ = cursorIndex_;
-  if (cursorIndex_ >= scrollOffset_ + rowsPerPage) scrollOffset_ = cursorIndex_ - rowsPerPage + 1;
+void CollectionsActivity::activateIndex(const int index) {
+  if (groupsCollapsed_) {
+    expandSingleGroup(index);
+    return;
+  }
+  if (index < 0 || index >= static_cast<int>(flatEntries_.size())) return;
+  std::string title;
+  std::string author;
+  std::string path;
+  if (!resolveEntryDetails(flatEntries_[static_cast<size_t>(index)], title, author, path)) return;
+  openBookSafely(path, title);
+}
 
-  if (!index_.stats().fileFound) {
-    display.drawWrappedText(
-        "No .crosspoint/collections.tsv found on SD card. Export from Calibre to get started.",
-        margin, listTop + 16, w - margin * 2, fg);
-  } else if (visibleRows_.empty()) {
-    display.drawWrappedText(
-        "No matching books found. If you copied new EPUBs via USB, run Refresh Library first.",
-        margin, listTop + 16, w - margin * 2, fg);
+void CollectionsActivity::onRowLongPress(const int index) {
+  if (!groupsCollapsed_ && visibleGroupIndices_.size() > 0) {
+    // Long-pressing a book row in expanded view collapses back to collection headers
+    groupsCollapsed_ = true;
+    uint16_t targetGroupRow = 0;
+    for (size_t g = 0; g < groupStartOffsets_.size(); ++g) {
+      if (groupStartOffsets_[g] <= index) targetGroupRow = static_cast<uint16_t>(g);
+    }
+    auto& nav = activeNav();
+    nav.reset(targetGroupRow + 1);
+    syncAllTabNavs();
+    requestUpdate();
+    return;
+  }
+  // Offer manual library.idx rebuild from collection header long-press
+  const char* OPTIONS[] = {tr(STR_OPEN), tr(STR_LIBRARY_REBUILD)};
+  app.clearTapFlash();
+  optionPopup_.show("Collections", OPTIONS, 2, 0, [this, index](const int choice) {
+    swallowHeldReleases();
+    if (choice == 0) {
+      activateIndex(index);
+    } else if (choice == 1) {
+      promptRebuildIndex();
+    }
+  });
+  requestUpdate();
+}
+
+void CollectionsActivity::handleBackAction() {
+  auto& nav = activeNav();
+  if (!query_.empty()) {
+    query_.clear();
+    rebuildViewModel();
+    nav.selected = listCount() > 0 ? 1 : 0;
+    nav.top = 0;
+    syncAllTabNavs();
+    requestUpdate();
+  } else if (!groupsCollapsed_ && !visibleGroupIndices_.empty()) {
+    // Step back from expanded book list to collapsed collection headers
+    const int cur = selectedEntry();
+    uint16_t targetGroupRow = 0;
+    for (size_t g = 0; g < groupStartOffsets_.size(); ++g) {
+      if (groupStartOffsets_[g] <= cur) targetGroupRow = static_cast<uint16_t>(g);
+    }
+    groupsCollapsed_ = true;
+    nav.reset(targetGroupRow + 1);
+    syncAllTabNavs();
+    requestUpdate();
   } else {
-    for (size_t i = 0; i < rowsPerPage && (scrollOffset_ + i) < visibleRows_.size(); ++i) {
-      const size_t rowIdx = scrollOffset_ + i;
-      const auto& row = visibleRows_[rowIdx];
-      const bool selected = !focusInTabBar_ && (rowIdx == cursorIndex_);
-      const int16_t ry = listTop + static_cast<int16_t>(i) * LyraExtendedMetrics::kRowHeight;
-
-      if (selected) {
-        display.fillRoundRect(margin, ry, w - margin * 2, LyraExtendedMetrics::kRowHeight - 2, radius, fg);
-      }
-
-      const uint16_t textCol = selected ? bg : fg;
-      if (row.isCollectionHeader) {
-        std::string hdr = row.collectionName + " (" + std::to_string(row.bookCount) + ")";
-        display.drawBoldRowText(hdr.c_str(), margin + 8, ry + 10, textCol);
-      } else {
-        display.drawBookRow(
-            row.book.displayTitle.c_str(),
-            row.book.displayAuthor.c_str(),
-            margin + (groupMode_ == GroupDisplayMode::ExpandedUnderHeaders ? 14 : 8),
-            ry + 4,
-            w - margin * 2 - 16,
-            textCol);
-      }
-    }
-  }
-
-  // Quiet unindexed notice if collections.tsv lists books not yet in library.idx
-  if (index_.stats().skippedUnindexed > 0) {
-    std::string note = std::to_string(index_.stats().skippedUnindexed) +
-                       " unindexed entry skipped · Refresh Library to sync";
-    display.drawFooterCaption(note.c_str(), margin, h - 18, fg);
-  }
-
-  // Non-crashing E-Ink modal if user tried opening a file deleted from SD after indexing
-  if (showMissingFileModal_) {
-    const int16_t mw = w - 24;
-    const int16_t mh = 110;
-    const int16_t mx = 12;
-    const int16_t my = (h - mh) / 2;
-    display.fillRoundRect(mx, my, mw, mh, radius, bg);
-    display.drawRoundRect(mx, my, mw, mh, radius, fg);
-    display.drawBoldRowText("Book Missing on SD Card", mx + 10, my + 12, fg);
-    display.drawWrappedText(missingFilePath_.c_str(), mx + 10, my + 34, mw - 20, fg);
-    display.drawFooterCaption("Press Confirm or Back to return", mx + 10, my + mh - 20, fg);
+    onGoHome(HomeMenuItem::COLLECTIONS);
   }
 }
 
-}  // namespace crosspoint::collections
+bool CollectionsActivity::handleCustomInput() {
+  if (optionPopup_.handleInput(mappedInput, [this] { requestUpdate(); })) return true;
+  if (lockNextConfirmRelease_ && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    lockNextConfirmRelease_ = false;
+    return true;
+  }
+  if (lockNextBackRelease_ && mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    lockNextBackRelease_ = false;
+    return true;
+  }
+  return false;
+}
+
+bool CollectionsActivity::handleButtons() {
+  const int count = listCount();
+  if (mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, LONG_PRESS_MS)) {
+    if (tabsFocused()) {
+      toggleSortDirection();
+    } else if (count > 0) {
+      onRowLongPress(selectedEntry());
+    }
+    return true;
+  }
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    handleBackAction();
+    return true;
+  }
+  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    if (tabsFocused()) {
+      onTabAction(activeTabIndex_);
+      return true;
+    }
+    if (count > 0) activateIndex(selectedEntry());
+    return true;
+  }
+  return false;
+}
+
+void CollectionsActivity::navigateButtons() {
+  const int count = listCount();
+  if (mappedInput.wasPressed(MappedInputManager::Button::NavNext) ||
+      mappedInput.wasPressed(MappedInputManager::Button::NavPrevious)) {
+    navigationStartedOnTabs = tabsFocused();
+  }
+
+  buttonNavigator.onNextPress([this, count] {
+    if (tabsFocused()) {
+      if (activeTabIndex_ + 1 < TAB_SLOTS) {
+        stepTab(1);
+      } else if (count > 0) {
+        moveRingTo(1);
+      } else {
+        stepTab(1);
+      }
+    } else if (count > 0) {
+      if (ringPos() == count) {
+        activeTabIndex_ = 0;
+        moveRingTo(0);
+      } else {
+        moveRingTo(ringPos() + 1);
+      }
+    }
+  });
+
+  buttonNavigator.onPreviousPress([this, count] {
+    if (tabsFocused()) {
+      if (activeTabIndex_ > 0) {
+        stepTab(-1);
+      } else if (count > 0) {
+        moveRingTo(count);
+      } else {
+        stepTab(-1);
+      }
+    } else if (count > 0) {
+      if (ringPos() <= 1) {
+        activeTabIndex_ = TAB_SLOTS - 1;
+        moveRingTo(0);
+      } else {
+        moveRingTo(ringPos() - 1);
+      }
+    }
+  });
+
+  buttonNavigator.onNextContinuous([this, count] {
+    if (navigationStartedOnTabs) {
+      activeNav().selected = 0;
+      stepTab(1);
+    } else if (count > 0) {
+      moveRingTo(ButtonNavigator::nextPageIndex(selectedEntry(), count, activeNav().pageRows()) + 1);
+    }
+  });
+
+  buttonNavigator.onPreviousContinuous([this, count] {
+    if (navigationStartedOnTabs) {
+      activeNav().selected = 0;
+      stepTab(-1);
+    } else if (count > 0) {
+      moveRingTo(ButtonNavigator::previousPageIndex(selectedEntry(), count, activeNav().pageRows()) + 1);
+    }
+  });
+}
+
+const char* CollectionsActivity::headerTitle() const { return headerTitleBuf_.c_str(); }
+
+void CollectionsActivity::buildHeader(UiScreen& screen) {
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const auto& theme = screen.theme();
+  fui::HeaderProps header;
+  header.title = headerTitle();
+  header.titleText = theme.titleText;
+  header.titleText.align = theme.headerTitleAlign;
+  header.sidePadding = theme.headerSidePadding;
+  header.minTouchSize = theme.minTouchSize;
+  header.styles = theme.popup;
+  if (header.styles.normal.border.kind == fui::PaintKind::None && theme.headerUnderline > 0) {
+    header.styles.normal.border = fui::Paint::solid(fui::Color::Black);
+    header.styles.normal.borderWidth = theme.headerUnderline;
+  }
+  header.trailingStyles = fui::plainStyles(fui::Paint::solid(fui::Color::Black));
+  header.borderEdges = fui::EdgeBottom;
+
+  GUI.applyHeaderStatus(renderer, header);
+  if (mappedInput.hasTouch()) {
+    header.leadingIcon = fui::bitmapFromIcon(icon_header_back_32);
+    header.leadingAction = ACTION_BACK;
+    // Search lives directly in the 3rd tab slot; keep optional touch refresh icon here
+    header.trailingIcon = fui::bitmapFromIcon(icon_refresh_cw_32);
+    header.trailingAction = ACTION_REBUILD;
+  }
+
+  const auto frameRect = screen.frame().screen();
+  const fui::Rect band = BaseTheme::headerBand(
+      renderer,
+      fui::Rect{frameRect.x, static_cast<int16_t>(metrics.topPadding), frameRect.width,
+                static_cast<int16_t>(metrics.headerHeight)},
+      header);
+  fui::header(screen.frame(), band, header);
+}
+
+void CollectionsActivity::buildScreen(UiScreen& screen) {
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  constexpr int READOUT_GAP = 4;
+  const int16_t readoutReserved =
+      static_cast<int16_t>(renderer.getLineHeight(SMALL_FONT_ID) + READOUT_GAP);
+  const Rect area = UITheme::getContentArea(renderer);
+  const auto bottomInset = static_cast<int16_t>(renderer.getScreenHeight() - area.y - area.height);
+
+  buildHeader(screen);
+  screen.setContentMarginFromScreen(
+      fui::Insets{static_cast<int16_t>(metrics.topPadding + metrics.headerHeight), 0,
+                  static_cast<int16_t>(bottomInset + metrics.buttonHintsHeight + readoutReserved), 0});
+  buildTabBar(screen);
+
+  if (!collectionsIndex_.stats().fileFound) {
+    screen.centeredText("No .crosspoint/collections.tsv found on SD card.");
+    return;
+  }
+  if (listCount() == 0) {
+    screen.centeredText(query_.empty() ? tr(STR_LIBRARY_EMPTY) : tr(STR_LIBRARY_NO_RESULTS));
+    return;
+  }
+  buildRows(screen);
+}
+
+void CollectionsActivity::buildRows(UiScreen& screen) {
+  auto& nav = activeNav();
+  const int count = listCount();
+
+  fui::ListProps props;
+  props.count = static_cast<uint16_t>(count);
+  props.action = ACTION_ROW;
+  props.inputMask = fui::InputTouch | fui::InputLongPress;
+  props.labelText = screen.theme().bodyText;
+  props.labelText.maxLines = 2;
+  props.rowGap = std::max<int16_t>(screen.theme().listRowGap, 6);
+  props.headerUnderline = false;
+  syncTabListViewport(screen, props);
+
+  const size_t cap = static_cast<size_t>(nav.visibleRows > 0 ? nav.visibleRows : 1) + 1;
+  if (winTitles_.size() < cap) winTitles_.resize(cap);
+  if (winAuthors_.size() < cap) winAuthors_.resize(cap);
+  if (!groupsCollapsed_ && winHeaders_.size() < cap) winHeaders_.resize(cap);
+
+  winItems_.clear();
+  if (winItems_.capacity() < cap) winItems_.reserve(cap);
+
+  int rows = 0;
+  int headers = 0;
+  uint16_t prevGroupIdx = 0xFFFF;
+  std::string rowPath;
+  std::string rowFile;
+  rowPath.reserve(160);
+  rowFile.reserve(128);
+
+  const auto& groups = collectionsIndex_.groups();
+  const int windowStart = static_cast<int>(props.topIndex);
+
+  for (int entry = windowStart; entry < count && rows < static_cast<int>(cap); ++entry) {
+    std::string& title = winTitles_[static_cast<size_t>(rows)];
+    std::string& author = winAuthors_[static_cast<size_t>(rows)];
+    fui::ListItem item;
+
+    if (groupsCollapsed_) {
+      const uint16_t gIdx = visibleGroupIndices_[static_cast<size_t>(entry)];
+      const uint16_t gCount = visibleGroupCounts_[static_cast<size_t>(entry)];
+      char countBuf[24];
+      snprintf(countBuf, sizeof(countBuf), "%u %s", static_cast<unsigned>(gCount),
+               gCount == 1 ? "book" : "books");
+      title = groups[gIdx].name;
+      author = countBuf;
+      item.label = title.c_str();
+      item.subtitle = author.c_str();
+    } else {
+      const FlatBookEntry& flat = flatEntries_[static_cast<size_t>(entry)];
+      if (!resolveEntryDetails(flat, title, author, rowPath, &rowFile)) continue;
+
+      const bool startsGroup =
+          (rows == 0 && (entry == 0 || flatEntries_[static_cast<size_t>(entry - 1)].groupIdx != flat.groupIdx)) ||
+          (rows > 0 && flat.groupIdx != prevGroupIdx);
+      prevGroupIdx = flat.groupIdx;
+
+      if (startsGroup) {
+        std::string& heading = winHeaders_[static_cast<size_t>(headers++)];
+        heading = groups[flat.groupIdx].name;
+        item.sectionHeading = heading.c_str();
+      }
+      item.label = title.c_str();
+      if (!author.empty()) item.subtitle = author.c_str();
+      if (!rowFile.empty()) item.icon = listIconFor(UITheme::getFileIcon(rowFile), 32);
+    }
+
+    item.actionValue = static_cast<int16_t>(entry);
+    winItems_.push_back(item);
+    rows++;
+  }
+
+  props.items = winItems_.data();
+  props.itemsWindowStart = static_cast<uint16_t>(windowStart);
+  props.itemsWindowCount = static_cast<uint16_t>(winItems_.size());
+  screen.list(props);
+}
+
+void CollectionsActivity::drawPositionReadout() const {
+  const int count = listCount();
+  if (count <= 0) return;
+
+  char buf[48];
+  const char* fmt = groupsCollapsed_ ? tr(STR_LIBRARY_GROUP_POSITION) : tr(STR_LIBRARY_POSITION);
+  snprintf(buf, sizeof(buf), fmt, selectedEntry() + 1, count);
+
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const int width = renderer.getTextWidth(SMALL_FONT_ID, buf);
+  const Rect area = UITheme::getContentArea(renderer);
+  const int right = std::max(renderer.getScreenWidth() - area.x - area.width, bottomCornerClearance());
+  const int x = renderer.getScreenWidth() - right - width - SIDE_PADDING;
+  const int y = area.y + area.height - metrics.buttonHintsHeight - renderer.getLineHeight(SMALL_FONT_ID);
+  renderer.drawText(SMALL_FONT_ID, x, y, buf, true);
+
+  const uint16_t skipped = collectionsIndex_.stats().skippedUnindexed;
+  if (skipped > 0) {
+    char skipBuf[48];
+    snprintf(skipBuf, sizeof(skipBuf), "%u unindexed skipped", static_cast<unsigned>(skipped));
+    const int left = std::max(area.x, bottomCornerClearance());
+    GUI.drawHelpText(renderer,
+                     Rect{left + SIDE_PADDING, y, renderer.getScreenWidth() / 2 - left - SIDE_PADDING,
+                          renderer.getLineHeight(SMALL_FONT_ID)},
+                     skipBuf);
+  }
+}
+
+void CollectionsActivity::render(RenderLock&& lock) {
+  if (optionPopup_.processRender(renderer, mappedInput)) return;
+  UiTabListActivity::render(std::move(lock));
+}
+
+void CollectionsActivity::drawFooter() {
+  drawPositionReadout();
+  const bool backGoesHome = groupsCollapsed_ && query_.empty();
+  const char* backLabel = backGoesHome ? tr(STR_HOME) : tr(STR_BACK);
+  const char* confirmLabel = tabsFocused() ? tr(STR_TOGGLE) : (groupsCollapsed_ ? tr(STR_SELECT) : tr(STR_OPEN));
+  const auto labels = mappedInput.mapLabels(backLabel, confirmLabel, tr(STR_DIR_UP), tr(STR_DIR_DOWN));
+  GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+}
+
+void CollectionsActivity::rebuildActionTrampoline(const fui::ActionEvent&, void* user) {
+  static_cast<CollectionsActivity*>(user)->promptRebuildIndex();
+}
+
+void CollectionsActivity::backActionTrampoline(const fui::ActionEvent&, void* user) {
+  static_cast<CollectionsActivity*>(user)->handleBackAction();
+}
