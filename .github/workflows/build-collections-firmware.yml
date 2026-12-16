@@ -1,0 +1,71 @@
+name: Build CrossPoint Firmware with Collections (Xteink X4 / X3)
+
+on:
+  workflow_dispatch:
+    inputs:
+      crosspoint_version:
+        description: "CrossPoint release tag or branch to patch (e.g. v2.1.0)"
+        required: true
+        default: "v2.1.0"
+      platformio_env:
+        description: "PlatformIO target board environment (Xteink X4 original / X3 shared)"
+        required: true
+        default: "xteink_x4"
+
+jobs:
+  compile-firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout your Collections Patch Bundle repository
+        uses: actions/checkout@v4
+        with:
+          path: patch-bundle
+
+      - name: Clone official crosspoint-reader (${{ inputs.crosspoint_version || 'v2.1.0' }})
+        run: |
+          git clone --depth 1 --branch "${{ inputs.crosspoint_version || 'v2.1.0' }}" \
+            https://github.com/crosspoint-reader/crosspoint-reader.git crosspoint-src
+
+      - name: Set up Python & PlatformIO
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PlatformIO Core
+        run: |
+          pip install --upgrade pip
+          pip install -U platformio
+
+      - name: Apply modular CollectionsActivity source & Home screen hook
+        run: |
+          python3 patch-bundle/scripts/apply_collections_patch.py \
+            --firmware-root crosspoint-src \
+            --bundle-root patch-bundle
+
+      - name: Compile ESP32-C3 firmware.bin for Xteink X4 / X3
+        working-directory: crosspoint-src
+        run: |
+          TARGET_ENV="${{ inputs.platformio_env || 'xteink_x4' }}"
+          if ! pio project config | grep -q "env:${TARGET_ENV}"; then
+            echo "Detected alternate env name in platformio.ini; selecting first matching X4/ESP32-C3 env..."
+            TARGET_ENV=$(python3 -c "
+          import configparser
+          c = configparser.ConfigParser()
+          c.read('platformio.ini')
+          envs = [s[4:] for s in c.sections() if s.startswith('env:')]
+          pick = next((e for e in envs if 'x4' in e.lower() and 'pro' not in e.lower() and 'classic' not in e.lower()), envs[0])
+          print(pick)
+          ")
+          fi
+          echo "Building PlatformIO environment: ${TARGET_ENV}"
+          pio run -e "${TARGET_ENV}"
+          mkdir -p ../dist-firmware
+          cp ".pio/build/${TARGET_ENV}/firmware.bin" "../dist-firmware/crosspoint-${{ inputs.crosspoint_version || 'v2.1.0' }}-${TARGET_ENV}-collections.bin"
+          cp ".pio/build/${TARGET_ENV}/firmware.bin" "../dist-firmware/firmware.bin"
+
+      - name: Upload compiled firmware.bin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crosspoint-x4-x3-collections-firmware
+          path: dist-firmware/*.bin
+          if-no-files-found: error
